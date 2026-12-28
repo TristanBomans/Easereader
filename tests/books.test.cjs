@@ -4,7 +4,7 @@ const { mkdtempSync } = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const JSZip = require('jszip');
-const { bookFilename, cleanTitle } = require('../lib/text');
+const { bookFilename, cleanLanguage, cleanTitle } = require('../lib/text');
 const { tidyEpub, tidyOpf } = require('../lib/epub');
 const { parseFeed } = require('../lib/sources/gutenberg');
 const { JsonList } = require('../lib/store');
@@ -26,6 +26,12 @@ test('filenames stay readable, because Kindle shows them as the title', () => {
 test('titles lose scraping noise', () => {
   assert.equal(cleanTitle('The_Final_Empire'), 'The Final Empire');
   assert.equal(cleanTitle('Dune (z-lib.org).epub'), 'Dune');
+});
+
+test('each book gets one tidy language', () => {
+  const cases = { 'Dutch;Dutch': 'Dutch', 'Dutch;English': 'Dutch', 'dutch': 'Dutch', ';French': 'French',
+    'English [en]': 'English', 'Traditional Chinese': 'Traditional Chinese', 'lgli/some/path.epub': '', '': '' };
+  for (const [raw, expected] of Object.entries(cases)) assert.equal(cleanLanguage(raw), expected, raw);
 });
 
 test('metadata gets the title, a real author, a language and a cover', () => {

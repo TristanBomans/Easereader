@@ -9,7 +9,7 @@ const { SendQueue } = require('./lib/sends');
 const { tidyEpub } = require('./lib/epub');
 const { bookDetails } = require('./lib/details');
 const { closeBrowser } = require('./lib/browser');
-const { bookFilename, cleanTitle, collapse } = require('./lib/text');
+const { bookFilename, cleanLanguage, cleanTitle, collapse } = require('./lib/text');
 
 const app  = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -71,6 +71,7 @@ function parseBook(input) {
   const source = SOURCES.find((candidate) => candidate.id === book.source);
   if (!source || !source.isDownloadId(book.id)) throw badRequest('Unknown book');
   book.title = cleanTitle(book.title) || 'Untitled';
+  book.language = cleanLanguage(book.language);
   // Covers are either absolute URLs or paths on our own /api/cover proxy.
   if (!/^(https?:\/\/|\/api\/cover\?)/.test(book.cover)) book.cover = '';
   return book;
@@ -94,7 +95,8 @@ app.get('/api/search', handle(async (req, res) => {
 
   const outcomes = await Promise.all(SOURCES.map(async (source) => {
     try {
-      return { source, results: await source.search(query) };
+      const books = await source.search(query);
+      return { source, results: books.map((book) => ({ ...book, language: cleanLanguage(book.language) })) };
     } catch (err) {
       console.error(`[${source.id}] search failed: ${err.message}`);
       return { source, results: [], error: err.message };
