@@ -63,6 +63,7 @@ it('chooses a device once, then sends with one tap and not twice', async () => {
 it('groups editions, filters by language and names a source that is down', async () => {
   await search('emma');
   expect(await screen.findByText(/2 editions/)).toBeInTheDocument();
+  expect(screen.getByText('English · 2 editions · Z-Library')).toBeInTheDocument();
   expect(screen.getByText('Project Gutenberg did not respond.')).toBeInTheDocument();
   await userEvent.click(screen.getByRole('button', { name: /Dutch/ }));
   expect(screen.queryByRole('heading', { name: 'Emma' })).not.toBeInTheDocument();

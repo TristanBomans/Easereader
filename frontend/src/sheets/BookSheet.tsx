@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { Bookmark, Check, Download, Send as SendIcon, Star } from 'lucide-react';
 import { downloadBook, type Book, type Device } from '../lib/api';
-import { formatDay, isTooLargeToEmail, type BookGroup } from '../lib/books';
+import { formatDay, isTooLargeToEmail, sourceName, type BookGroup } from '../lib/books';
 import { isActive, useDetails, useDevices, useLastSend, useMyDevice, useSendActions, useToggleSaved } from '../lib/data';
 import { closeSheet, openSheet } from '../lib/route';
 import { showError, showToast } from '../lib/toast';
@@ -55,7 +55,7 @@ function Description({ text }: { text: string }) {
 function Editions({ editions, selected, onSelect }: { editions: Book[]; selected: Book; onSelect: (book: Book) => void }) {
   const [showAll, setShowAll] = React.useState(false);
   return (
-    <fieldset className="mt-6">
+    <fieldset className="mt-6 min-w-0">
       <legend className="mb-2 text-[13px] text-fg-2">{editions.length} editions</legend>
       <div className="divide-y divide-border overflow-hidden rounded-2xl border border-border">
         {(showAll ? editions : editions.slice(0, 4)).map((edition) => (
@@ -63,8 +63,8 @@ function Editions({ editions, selected, onSelect }: { editions: Book[]; selected
             <input type="radio" name="edition" className="sr-only" checked={edition === selected} onChange={() => onSelect(edition)} />
             <Cover src={edition.cover} title="" className="w-7 rounded-sm" />
             <span className="min-w-0 flex-1">
-              <span className="block truncate text-sm">{edition.publisher || edition.title}</span>
-              <span className="block truncate text-[13px] tabular-nums text-fg-3">{[edition.year, edition.filesize, isTooLargeToEmail(edition) && 'may be too large to send'].filter(Boolean).join(' · ') || 'EPUB'}</span>
+              <span className="block truncate text-sm">{sourceName(edition)}</span>
+              <span className="block truncate text-[13px] tabular-nums text-fg-3">{[isTooLargeToEmail(edition) && 'May be too large to send', edition.year, edition.filesize, edition.source !== 'gutenberg' && edition.publisher].filter(Boolean).join(' · ') || 'EPUB'}</span>
             </span>
             {edition === selected && <Check aria-hidden="true" className="size-[18px] shrink-0 text-accent" />}
           </label>
@@ -132,6 +132,7 @@ export function BookSheet({ group, open }: { group: BookGroup; open: boolean }) 
           <h2 className="line-clamp-4 text-lg font-medium leading-snug tracking-tight">{book.title}</h2>
           {book.author && <p className="mt-1 line-clamp-2 text-sm text-fg-2">{book.author}</p>}
           <p className="mt-2 text-[13px] tabular-nums text-fg-3">{facts}</p>
+          <p className="mt-1 text-[13px] text-fg-3">From <span className="text-fg-2">{sourceName(book)}</span></p>
           {details?.rating && (
             <p className="mt-1 flex items-center gap-1 text-[13px] tabular-nums text-fg-2">
               <Star aria-hidden="true" className="size-3.5 fill-current" />{details.rating.toFixed(1)}

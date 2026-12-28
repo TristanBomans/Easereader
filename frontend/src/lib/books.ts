@@ -2,6 +2,10 @@ import type { Book } from './api';
 
 export type BookGroup = { key: string; best: Book; editions: Book[] };
 
+// Short enough for a phone; an unknown source still shows its id.
+const SOURCE_NAMES: Record<string, string> = { zlibrary: 'Z-Library', libgen: 'LibGen', gutenberg: 'Gutenberg' };
+export const sourceName = (book: Pick<Book, 'source'>) => SOURCE_NAMES[book.source] ?? book.source;
+
 const plain = (value: string) =>
   value.toLowerCase().normalize('NFKD').replace(/\p{M}/gu, '').replace(/&/g, ' and ');
 
