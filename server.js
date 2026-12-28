@@ -3,6 +3,7 @@ const path       = require('path');
 const fs         = require('fs');
 const nodemailer = require('nodemailer');
 const multer     = require('multer');
+const sharp      = require('sharp');
 const { v4: uuidv4 } = require('uuid');
 const { JsonList } = require('./lib/store');
 const { SendQueue } = require('./lib/sends');
@@ -31,21 +32,54 @@ const sendStore    = new JsonList(path.join(DATA_DIR, 'sends.json'));
 const savedStore   = new JsonList(path.join(DATA_DIR, 'saved.json'));
 
 // ── Multer (profile image uploads) ──────────────────────────────────────────
-const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, UPLOADS_DIR),
-  filename:    (req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase() || '.jpg';
-    cb(null, uuidv4() + ext);
-  },
-});
+// Files land in memory first; a middleware below compresses them to under 1 MB
+// before writing to disk. The upload limit is generous because phone photos
+// are often 5-15 MB straight from the camera.
 const upload = multer({
-  storage,
-  limits: { fileSize: 5 * 1024 * 1024 },
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 20 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
     if (/^image\//.test(file.mimetype)) cb(null, true);
     else cb(new Error('Only image files are allowed'));
   },
 });
+
+// Compress a profile photo to fit under 1 MB. Profile pictures are shown as
+// small avatars, so 512px is plenty; quality steps down until the size fits.
+const MAX_AVATAR_BYTES = 1024 * 1024;
+
+async function compressAvatar(buffer) {
+  const image = sharp(buffer, { failOn: 'none' });
+  const metadata = await image.metadata();
+  const size = Math.min(metadata.width || 512, metadata.height || 512, 512);
+
+  for (const quality of [85, 70, 55, 40, 25]) {
+    const output = await sharp(buffer, { failOn: 'none' })
+      .resize(size, size, { fit: 'inside', withoutEnlargement: true })
+      .jpeg({ quality, mozjpeg: true })
+      .toBuffer();
+    if (output.length <= MAX_AVATAR_BYTES) return output;
+  }
+  // Even at the lowest quality, force the size down by shrinking dimensions.
+  return sharp(buffer, { failOn: 'none' })
+    .resize(256, 256, { fit: 'inside', withoutEnlargement: true })
+    .jpeg({ quality: 20, mozjpeg: true })
+    .toBuffer();
+}
+
+// Sits between multer and the route handler: compresses the in-memory upload
+// and writes it to disk, so handlers can keep using req.file.filename as before.
+function processAvatar(req, res, next) {
+  if (!req.file) return next();
+  compressAvatar(req.file.buffer)
+    .then((compressed) => {
+      const filename = `${uuidv4()}.jpg`;
+      fs.writeFileSync(path.join(UPLOADS_DIR, filename), compressed);
+      req.file.filename = filename;
+      next();
+    })
+    .catch((err) => next(err));
+}
 
 // ── Middleware ───────────────────────────────────────────────────────────────
 app.use(express.json());
@@ -348,7 +382,7 @@ app.get('/api/profiles', (req, res) => {
   })));
 });
 
-app.post('/api/profiles', upload.single('image'), (req, res) => {
+app.post('/api/profiles', upload.single('image'), processAvatar, (req, res) => {
   const { name, destEmail, senderId } = req.body;
   if (!name || !destEmail || !senderId) return res.status(400).json({ error: 'name, destEmail and senderId are required' });
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(destEmail)) return res.status(400).json({ error: 'Invalid destEmail' });
@@ -370,7 +404,7 @@ app.post('/api/profiles', upload.single('image'), (req, res) => {
   res.json({ ...profile, senderLabel });
 });
 
-app.put('/api/profiles/:id', upload.single('image'), (req, res) => {
+app.put('/api/profiles/:id', upload.single('image'), processAvatar, (req, res) => {
   const profiles = profileStore.read();
   const idx = profiles.findIndex(p => p.id === req.params.id);
   if (idx === -1) return res.status(404).json({ error: 'Profile not found' });
