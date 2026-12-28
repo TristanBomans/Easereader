@@ -11,8 +11,6 @@ import { DeleteButton } from '../ui/DeleteButton';
 import { Field, SelectField } from '../ui/Field';
 import { Sheet } from '../ui/Sheet';
 
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
-
 function DeviceForm({ device, accounts, open }: { device?: Device; accounts: EmailAccount[]; open: boolean }) {
   const formId = React.useId();
   const [name, setName] = React.useState(device?.name ?? '');
@@ -73,8 +71,8 @@ function DeviceForm({ device, accounts, open }: { device?: Device; accounts: Ema
             className="sr-only"
             onChange={(event) => {
               const file = event.target.files?.[0];
-              if (file && file.size > MAX_IMAGE_BYTES) showError('Could not use this photo', new Error('Choose one smaller than 5 MB.'));
-              else if (file) setImage(file);
+              // The server compresses any size down to under 1 MB.
+              if (file) setImage(file);
             }}
           />
         </label>
