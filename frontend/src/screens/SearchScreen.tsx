@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { CloudOff, History, Search, SearchX, X } from 'lucide-react';
 import type { Book } from '../lib/api';
-import { groupBooks, languageCounts, sourceName, type BookGroup } from '../lib/books';
+import { groupBooks, languageCounts, sourceCounts, type BookGroup } from '../lib/books';
 import { useDevices, useMyDevice, useSaved, useSearch, useSends } from '../lib/data';
 import { openSheet, openView } from '../lib/route';
 import { deviceIdStore, languageStore, queryStore, recentSearches, runSearch } from '../lib/store';
@@ -63,7 +63,9 @@ function SearchBar() {
 
 function ResultRow({ group }: { group: BookGroup }) {
   const { best, editions } = group;
-  const meta = [best.language, editions.length > 1 ? `${editions.length} editions` : best.year, sourceName(best)].filter(Boolean).join(' · ');
+  // The first source is the one a tap on the arrow sends from.
+  const [[source], ...others] = sourceCounts(editions);
+  const meta = [best.language, editions.length > 1 ? `${editions.length} editions` : best.year, others.length ? `${source} +${others.length}` : source].filter(Boolean).join(' · ');
   return <BookRow book={best} group={group} meta={meta} trailing={<SendButton book={best} group={group} />} />;
 }
 

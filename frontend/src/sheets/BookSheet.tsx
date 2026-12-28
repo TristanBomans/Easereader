@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { Bookmark, Check, Download, Send as SendIcon, Star } from 'lucide-react';
 import { downloadBook, type Book, type Device } from '../lib/api';
-import { formatDay, isTooLargeToEmail, sourceName, type BookGroup } from '../lib/books';
+import { formatDay, isTooLargeToEmail, sourceCounts, sourceName, type BookGroup } from '../lib/books';
 import { isActive, useDetails, useDevices, useLastSend, useMyDevice, useSendActions, useToggleSaved } from '../lib/data';
 import { closeSheet, openSheet } from '../lib/route';
 import { showError, showToast } from '../lib/toast';
@@ -56,7 +56,7 @@ function Editions({ editions, selected, onSelect }: { editions: Book[]; selected
   const [showAll, setShowAll] = React.useState(false);
   return (
     <fieldset className="mt-6 min-w-0">
-      <legend className="mb-2 text-[13px] text-fg-2">{editions.length} editions</legend>
+      <legend className="mb-2 text-[13px] text-fg-2">{editions.length} editions · {sourceCounts(editions).map(([name, count]) => `${name} ${count}`).join(', ')}</legend>
       <div className="divide-y divide-border overflow-hidden rounded-2xl border border-border">
         {(showAll ? editions : editions.slice(0, 4)).map((edition) => (
           <label key={`${edition.source}:${edition.id}`} className="flex min-h-14 cursor-pointer items-center gap-3 px-3.5 py-2 has-checked:bg-elevated has-focus-visible:outline-2 has-focus-visible:-outline-offset-2 has-focus-visible:outline-accent">
@@ -126,7 +126,7 @@ export function BookSheet({ group, open }: { group: BookGroup; open: boolean }) 
         </div>
       }
     >
-      <div className="flex gap-4 pr-9">
+      <div className="flex gap-4">
         <Cover src={book.cover} title={book.title} className="w-24 self-start rounded-lg" />
         <div className="min-w-0 flex-1 self-center">
           <h2 className="line-clamp-4 text-lg font-medium leading-snug tracking-tight">{book.title}</h2>

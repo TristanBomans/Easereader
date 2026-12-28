@@ -6,6 +6,13 @@ export type BookGroup = { key: string; best: Book; editions: Book[] };
 const SOURCE_NAMES: Record<string, string> = { zlibrary: 'Z-Library', libgen: 'LibGen', gutenberg: 'Gutenberg' };
 export const sourceName = (book: Pick<Book, 'source'>) => SOURCE_NAMES[book.source] ?? book.source;
 
+// How many editions each source has, starting with the source of the best one.
+export function sourceCounts(editions: Book[]): [string, number][] {
+  const counts = new Map<string, number>();
+  for (const book of editions) counts.set(sourceName(book), (counts.get(sourceName(book)) ?? 0) + 1);
+  return Array.from(counts);
+}
+
 const plain = (value: string) =>
   value.toLowerCase().normalize('NFKD').replace(/\p{M}/gu, '').replace(/&/g, ' and ');
 

@@ -64,11 +64,11 @@ export function Sheet({ open, onClose, title, hideTitle, footer, children }: She
             }}
             className="pointer-events-auto flex max-h-[92dvh] w-full flex-col rounded-t-3xl border-t border-border-strong bg-surface outline-none data-[state=closed]:animate-sheet-out data-[state=open]:animate-sheet-in sm:max-h-[85dvh] sm:max-w-md sm:rounded-3xl sm:border"
           >
-            <div {...drag} className={cn('shrink-0 touch-none', hideTitle && 'relative z-10 h-7 sm:h-6')}>
+            <div {...drag} className="shrink-0 touch-none">
               <div className="mx-auto mt-2 h-1 w-9 rounded-full bg-border-strong sm:hidden" />
-              <div className={cn('flex min-h-13 items-center gap-3 py-1 pl-5 pr-2', hideTitle && 'absolute right-0 top-1')}>
+              <div className={cn('flex items-center gap-3 pl-5 pr-2', hideTitle ? '-mt-1 sm:mt-1' : 'min-h-13 py-1')}>
                 <Dialog.Title className={cn('min-w-0 flex-1 truncate text-[17px] font-medium', hideTitle && 'sr-only')}>{title}</Dialog.Title>
-                <Dialog.Close className="ml-auto flex size-11 items-center justify-center rounded-full bg-surface text-fg-2 hover:bg-hover hover:text-fg" aria-label="Close">
+                <Dialog.Close className="ml-auto flex size-11 items-center justify-center rounded-full text-fg-2 hover:bg-hover hover:text-fg" aria-label="Close">
                   <X className="size-5" />
                 </Dialog.Close>
               </div>

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Book } from './api';
-import { bookKey, formatDay, groupBooks, isTooLargeToEmail, languageCounts } from './books';
+import { bookKey, formatDay, groupBooks, isTooLargeToEmail, languageCounts, sourceCounts } from './books';
 
 const book = (fields: Partial<Book>): Book => ({
   source: 'zlibrary', id: '1', title: 'Pride and Prejudice', author: 'Jane Austen', publisher: '',
@@ -35,6 +35,11 @@ describe('groupBooks', () => {
     expect(group.best.id).toBe('good');
     expect(isTooLargeToEmail(group.editions[2])).toBe(true);
   });
+});
+
+it('counts editions per source, the best edition first', () => {
+  const [group] = groupBooks([book({ id: '1' }), book({ id: '2', source: 'gutenberg' }), book({ id: '3' })]);
+  expect(sourceCounts(group.editions)).toEqual([['Z-Library', 2], ['Gutenberg', 1]]);
 });
 
 it('counts languages, most common first', () => {
