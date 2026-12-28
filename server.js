@@ -34,10 +34,10 @@ const savedStore   = new JsonList(path.join(DATA_DIR, 'saved.json'));
 // ── Multer (profile image uploads) ──────────────────────────────────────────
 // Files land in memory first; a middleware below compresses them to under 1 MB
 // before writing to disk. The upload limit is generous because phone photos
-// are often 5-15 MB straight from the camera.
+// are often 5-15 MB straight from the camera, and some are much larger.
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 20 * 1024 * 1024 },
+  limits: { fileSize: 100 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
     if (/^image\//.test(file.mimetype)) cb(null, true);
     else cb(new Error('Only image files are allowed'));
@@ -45,25 +45,41 @@ const upload = multer({
 });
 
 // Compress a profile photo to fit under 1 MB. Profile pictures are shown as
-// small avatars, so 512px is plenty; quality steps down until the size fits.
+// small avatars, so we start at 512px and step quality and dimensions down
+// until the result fits. The loop always terminates: at 64px and quality 10
+// even the noisiest image is a few KB.
 const MAX_AVATAR_BYTES = 1024 * 1024;
 
 async function compressAvatar(buffer) {
-  const image = sharp(buffer, { failOn: 'none' });
-  const metadata = await image.metadata();
-  const size = Math.min(metadata.width || 512, metadata.height || 512, 512);
+  const metadata = await sharp(buffer, { failOn: 'none' }).metadata();
+  let size = Math.min(metadata.width || 512, metadata.height || 512, 512);
 
-  for (const quality of [85, 70, 55, 40, 25]) {
-    const output = await sharp(buffer, { failOn: 'none' })
-      .resize(size, size, { fit: 'inside', withoutEnlargement: true })
-      .jpeg({ quality, mozjpeg: true })
-      .toBuffer();
-    if (output.length <= MAX_AVATAR_BYTES) return output;
+  while (size >= 64) {
+    // Binary search the highest quality that fits at this dimension.
+    let lo = 10;
+    let hi = 90;
+    let best = null;
+    while (lo <= hi) {
+      const quality = Math.floor((lo + hi) / 2);
+      const output = await sharp(buffer, { failOn: 'none' })
+        .resize(size, size, { fit: 'inside', withoutEnlargement: true })
+        .jpeg({ quality, mozjpeg: true })
+        .toBuffer();
+      if (output.length <= MAX_AVATAR_BYTES) {
+        best = output;
+        lo = quality + 1;
+      } else {
+        hi = quality - 1;
+      }
+    }
+    if (best) return best;
+    size = Math.floor(size / 2);
   }
-  // Even at the lowest quality, force the size down by shrinking dimensions.
+
+  // Last resort: 64px at minimum quality. Always under 1 MB.
   return sharp(buffer, { failOn: 'none' })
-    .resize(256, 256, { fit: 'inside', withoutEnlargement: true })
-    .jpeg({ quality: 20, mozjpeg: true })
+    .resize(64, 64, { fit: 'inside', withoutEnlargement: true })
+    .jpeg({ quality: 10, mozjpeg: true })
     .toBuffer();
 }
 
@@ -79,6 +95,31 @@ function processAvatar(req, res, next) {
       next();
     })
     .catch((err) => next(err));
+}
+
+// One-time pass over existing uploads: anything over 1 MB gets compressed in
+// place. Runs at startup so old large photos are shrunk without re-uploading.
+async function compressExistingAvatars() {
+  let entries;
+  try {
+    entries = await fs.promises.readdir(UPLOADS_DIR, { withFileTypes: true });
+  } catch {
+    return; // Uploads directory does not exist yet.
+  }
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const filePath = path.join(UPLOADS_DIR, entry.name);
+    try {
+      const stat = await fs.promises.stat(filePath);
+      if (stat.size <= MAX_AVATAR_BYTES) continue;
+      const buffer = await fs.promises.readFile(filePath);
+      const compressed = await compressAvatar(buffer);
+      await fs.promises.writeFile(filePath, compressed);
+      console.log(`Compressed existing avatar ${entry.name}: ${Math.round(stat.size / 1024)}KB -> ${Math.round(compressed.length / 1024)}KB`);
+    } catch (err) {
+      console.warn(`Could not compress ${entry.name}: ${err.message}`);
+    }
+  }
 }
 
 // ── Middleware ───────────────────────────────────────────────────────────────
@@ -461,7 +502,10 @@ app.use((err, _req, res, _next) => {
   res.status(err.statusCode || 400).json({ error: err.message });
 });
 
-const server = app.listen(PORT, () => console.log(`Easereader API running at http://localhost:${PORT}`));
+const server = app.listen(PORT, () => {
+  console.log(`Easereader API running at http://localhost:${PORT}`);
+  compressExistingAvatars().catch((err) => console.warn('Avatar migration failed:', err.message));
+});
 
 for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, async () => {
