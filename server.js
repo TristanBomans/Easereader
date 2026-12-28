@@ -1,47 +1,30 @@
 const express    = require('express');
-const puppeteer  = require('puppeteer');
 const path       = require('path');
-const https      = require('https');
-const http       = require('http');
 const fs         = require('fs');
 const nodemailer = require('nodemailer');
 const multer     = require('multer');
-const { WebSocketServer, WebSocket } = require('ws');
 const { v4: uuidv4 } = require('uuid');
-const { ZLibraryStrategy, AnnasArchiveStrategy } = require('./download-strategies');
+const { JsonList } = require('./lib/store');
+const { SendQueue } = require('./lib/sends');
+const { tidyEpub } = require('./lib/epub');
+const { bookDetails } = require('./lib/details');
+const { closeBrowser } = require('./lib/browser');
+const { bookFilename, cleanTitle, collapse } = require('./lib/text');
 
-const app      = express();
-const PORT     = Number(process.env.PORT || 3000);
+const app  = express();
+const PORT = Number(process.env.PORT || 3000);
 
-// Developer-configurable book source choices. URLs exposed in Settings and
-// accepted from clients must be declared here.
-const BOOK_SOURCE_OPTIONS = {
-  zlibrary: [
-    { label: 'zlib.bz', url: 'https://zlib.bz' },
-    { label: 'articles.sk', url: 'https://articles.sk' },
-    { label: '1lib.sk', url: 'https://1lib.sk' },
-    { label: 'z-library.website', url: 'https://z-library.website' },
-  ],
-  AnnasArchive: [
-    { label: 'annas-archive.gl', url: 'https://annas-archive.gl' },
-    { label: 'annas-archive.pk', url: 'https://annas-archive.pk' },
-    { label: 'annas-archive.gd', url: 'https://annas-archive.gd' },
-  ],
-};
+// Order matters: results of the first source come first.
+const SOURCES = [require('./lib/sources/zlibrary'), require('./lib/sources/gutenberg')];
 
-const DATA_DIR     = process.env.CONFIG_DIR || path.join(__dirname, 'data');
-const UPLOADS_DIR  = path.join(DATA_DIR, 'uploads');
-const SENDERS_FILE = path.join(DATA_DIR, 'senders.json');
-const PROFILES_FILE= path.join(DATA_DIR, 'profiles.json');
+const DATA_DIR    = process.env.CONFIG_DIR || path.join(__dirname, 'data');
+const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
-// ── Ensure data dirs & seed files exist ─────────────────────────────────────
-[DATA_DIR, UPLOADS_DIR].forEach(d => { if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true }); });
-if (!fs.existsSync(SENDERS_FILE))  fs.writeFileSync(SENDERS_FILE,  '[]', 'utf8');
-if (!fs.existsSync(PROFILES_FILE)) fs.writeFileSync(PROFILES_FILE, '[]', 'utf8');
-
-// ── JSON helpers ────────────────────────────────────────────────────────────
-function readJSON(file)        { return JSON.parse(fs.readFileSync(file, 'utf8')); }
-function writeJSON(file, data) { fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf8'); }
+const senderStore  = new JsonList(path.join(DATA_DIR, 'senders.json'));
+const profileStore = new JsonList(path.join(DATA_DIR, 'profiles.json'));
+const sendStore    = new JsonList(path.join(DATA_DIR, 'sends.json'));
+const savedStore   = new JsonList(path.join(DATA_DIR, 'saved.json'));
 
 // ── Multer (profile image uploads) ──────────────────────────────────────────
 const storage = multer.diskStorage({
@@ -62,186 +45,85 @@ const upload = multer({
 
 // ── Middleware ───────────────────────────────────────────────────────────────
 app.use(express.json());
-// The legacy frontend was deliberately removed. A future UI can consume the
-// JSON API below and may be hosted separately or mounted here later.
 app.use('/uploads', express.static(UPLOADS_DIR));
 
-// ── Puppeteer browser ────────────────────────────────────────────────────────
-let browser = null;
-let progressWebSocketServer = null;
-const htmlPreviews = new Map();
-
-function broadcastDownloadProgress(event) {
-  if (!progressWebSocketServer) return;
-  const payload = JSON.stringify({ type: 'download_progress', timestamp: new Date().toISOString(), ...event });
-  for (const client of progressWebSocketServer.clients) {
-    if (client.readyState === WebSocket.OPEN) client.send(payload);
-  }
-}
-
-function storeHtmlPreview(html, contentType = 'text/html') {
-  const id = uuidv4();
-  htmlPreviews.set(id, {
-    html: String(html || '').slice(0, 500000),
-    contentType,
-    createdAt: Date.now(),
-  });
-  return id;
-}
-
-function detectHtmlPayload(buffer, contentType = '') {
-  const ct = String(contentType || '').toLowerCase();
-  if (ct.includes('text/html') || ct.includes('application/xhtml+xml')) return true;
-
-  const head = buffer.slice(0, 2048).toString('utf8').trimStart().toLowerCase();
-  return head.startsWith('<!doctype html') || head.startsWith('<html') || head.includes('<head');
-}
-
-setInterval(() => {
-  const cutoff = Date.now() - (30 * 60 * 1000);
-  for (const [id, item] of htmlPreviews.entries()) {
-    if (item.createdAt < cutoff) htmlPreviews.delete(id);
-  }
-}, 5 * 60 * 1000);
-
-// Chromium holds 300–400 MB while open. On small hosts set BROWSER_IDLE_MINUTES
-// to close it after that long without use; 0 (default) keeps it open, which
-// also keeps the source's session cookies between a search and its download.
-const BROWSER_IDLE_MS = Math.max(0, Number(process.env.BROWSER_IDLE_MINUTES) || 0) * 60 * 1000;
-let browserIdleTimer = null;
-
-function scheduleBrowserIdleClose() {
-  if (!BROWSER_IDLE_MS) return;
-  clearTimeout(browserIdleTimer);
-  browserIdleTimer = setTimeout(async () => {
-    if (!browser) return;
-    // A download can keep a page open for minutes; only close a browser nobody uses.
-    const pages = await browser.pages().catch(() => []);
-    if (pages.length > 1) return scheduleBrowserIdleClose();
-    await restartBrowser(`idle for ${BROWSER_IDLE_MS / 60000} min`);
-  }, BROWSER_IDLE_MS);
-  browserIdleTimer.unref();
-}
-
-async function getBrowser() {
-  if (!browser || !browser.connected) {
-    console.log('Launching browser…');
-    browser = await puppeteer.launch({
-      headless: true,
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-blink-features=AutomationControlled'],
-    });
-    console.log('Browser ready.');
-  }
-  scheduleBrowserIdleClose();
-  return browser;
-}
-
-async function restartBrowser(reason) {
-  const oldBrowser = browser;
-  browser = null;
-  if (oldBrowser) {
-    console.warn(`Restarting browser session: ${reason}`);
-    await oldBrowser.close().catch(err => console.warn('Browser close failed:', err.message));
-  }
-}
-
-// ── HTTP fetch with redirect follow (returns IncomingMessage) ────────────────
-function fetchWithRedirects(url, headers, maxRedirects = 10) {
-  return new Promise((resolve, reject) => {
-    const protocol = url.startsWith('https:') ? https : http;
-    protocol.get(url, { headers }, (res) => {
-      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && maxRedirects > 0) {
-        res.resume();
-        resolve(fetchWithRedirects(new URL(res.headers.location, url).href, headers, maxRedirects - 1));
-      } else {
-        resolve(res);
-      }
-    }).on('error', reject);
+function handle(route) {
+  return (req, res) => Promise.resolve(route(req, res)).catch((err) => {
+    console.error(`${req.method} ${req.path} failed: ${err.message}`);
+    if (!res.headersSent) res.status(err.statusCode || 500).json({ error: err.message });
   });
 }
 
-function remoteHttpError(statusCode, baseUrl) {
-  const err = new Error(`Remote HTTP ${statusCode}`);
-  err.code = 'REMOTE_HTTP';
-  err.statusCode = statusCode;
-  err.baseUrl = baseUrl;
-  return err;
+function badRequest(message) {
+  return Object.assign(new Error(message), { statusCode: 400 });
 }
 
-// ── Get cookies from Puppeteer context ───────────────────────────────────────
-async function getSourceCookies(baseUrl) {
-  const b = await getBrowser();
-  const tmp = await b.newPage();
-  try {
-    const client = await tmp.createCDPSession();
-    const { cookies } = await client.send('Network.getAllCookies');
-    await client.detach();
-    const hostname = new URL(baseUrl).hostname;
-    return cookies
-      .filter(c => {
-        const domain = (c.domain || '').replace(/^\./, '');
-        return domain && (hostname === domain || hostname.endsWith(`.${domain}`));
-      })
-      .map(c => `${c.name}=${c.value}`)
-      .join('; ');
-  } finally {
-    await tmp.close().catch(() => {});
-  }
+// ── Books ────────────────────────────────────────────────────────────────────
+const BOOK_FIELDS = ['source', 'id', 'title', 'author', 'publisher', 'language', 'year', 'filesize', 'cover', 'url'];
+
+// Keeps only known fields, so nothing else a client sends is stored or fetched.
+function parseBook(input) {
+  const book = Object.fromEntries(BOOK_FIELDS.map((field) => [field, collapse(input?.[field]).slice(0, 1000)]));
+  const source = SOURCES.find((candidate) => candidate.id === book.source);
+  if (!source || !source.isDownloadId(book.id)) throw badRequest('Unknown book');
+  book.title = cleanTitle(book.title) || 'Untitled';
+  if (!/^https?:\/\//.test(book.cover)) book.cover = '';
+  return book;
 }
 
-// ── Download EPUB to buffer ──────────────────────────────────────────────────
-async function fetchDownloadFromBase(dlPath, baseUrl, cookieStr) {
-  if (!dlPath || !/^\/dl\/[A-Za-z0-9_-]+$/.test(dlPath)) throw new Error('Invalid download path');
-  const fileRes = await fetchWithRedirects(`${baseUrl}${dlPath}`, {
-    'Cookie':          cookieStr,
-    'User-Agent':      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    'Referer':         baseUrl + '/',
-    'Accept':          '*/*',
-    'Accept-Language': 'en-US,en;q=0.9',
-  });
-  if (fileRes.statusCode >= 400) throw remoteHttpError(fileRes.statusCode, baseUrl);
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    fileRes.on('data', c => chunks.push(c));
-    fileRes.on('end',  () => resolve({
-      buffer: Buffer.concat(chunks),
-      contentType: fileRes.headers['content-type'] || '',
-      baseUrl,
-    }));
-    fileRes.on('error', reject);
-  });
+async function fetchBook(book) {
+  const source = SOURCES.find((candidate) => candidate.id === book.source);
+  if (!source) throw new Error('This book came from a source that is no longer available. Search for it again.');
+  return tidyEpub(await source.download(book), book);
 }
 
-async function downloadToBuffer(dlPath, _title = '', baseUrl) {
-  if (!dlPath || !/^\/dl\/[A-Za-z0-9_-]+$/.test(dlPath)) throw new Error('Invalid download path');
+const SEARCH_CACHE_MS = 10 * 60 * 1000;
+const searchCache = new Map();
 
-  const cookieStr = await getSourceCookies(baseUrl);
-  try {
-    const result = await fetchDownloadFromBase(dlPath, baseUrl, cookieStr);
-    if (!detectHtmlPayload(result.buffer, result.contentType)) return result;
+app.get('/api/search', handle(async (req, res) => {
+  const query = collapse(req.query.q).slice(0, 200);
+  if (!query) return res.json({ results: [], sources: [] });
+  const key = query.toLowerCase();
+  const cached = searchCache.get(key);
+  if (cached && Date.now() - cached.at < SEARCH_CACHE_MS) return res.json(cached.body);
 
-    const htmlPreviewId = storeHtmlPreview(result.buffer.toString('utf8'), result.contentType);
-    const htmlError = new Error(`Download blocked by source website (${new URL(baseUrl).host}).`);
-    htmlError.code = 'SOURCE_HTML';
-    htmlError.htmlPreviewId = htmlPreviewId;
-    throw htmlError;
-  } catch (err) {
-    if (err.statusCode === 503) {
-      await restartBrowser('remote download returned HTTP 503');
-      const upstream503Error = new Error('The selected source website returned HTTP 503. The browser session was restarted; select another URL or try again.');
-      upstream503Error.code = 'UPSTREAM_503_BROWSER_RESTARTED';
-      upstream503Error.retrySuggested = true;
-      throw upstream503Error;
+  const outcomes = await Promise.all(SOURCES.map(async (source) => {
+    try {
+      return { source, results: await source.search(query) };
+    } catch (err) {
+      console.error(`[${source.id}] search failed: ${err.message}`);
+      return { source, results: [], error: err.message };
     }
-    if (err.code === 'SOURCE_HTML') throw err;
-    const downloadError = new Error(`Download failed from ${baseUrl}: ${err.message}`);
-    downloadError.code = 'DOWNLOAD_FAILED';
-    downloadError.statusCode = err.statusCode;
-    throw downloadError;
+  }));
+  const body = {
+    results: outcomes.flatMap((outcome) => outcome.results),
+    sources: outcomes.map(({ source, results, error }) => ({
+      id: source.id, label: source.label, count: results.length, error: error || null,
+    })),
+  };
+  // Never report an outage as "nothing found".
+  if (outcomes.every((outcome) => outcome.error)) return res.status(502).json({ error: outcomes[0].error });
+  if (outcomes.every((outcome) => !outcome.error)) {
+    if (searchCache.size > 100) searchCache.delete(searchCache.keys().next().value);
+    searchCache.set(key, { at: Date.now(), body });
   }
-}
+  res.json(body);
+}));
 
-// ── Build nodemailer transport for a sender ──────────────────────────────────
+app.get('/api/details', handle(async (req, res) => {
+  const book = parseBook(req.query);
+  res.json(await bookDetails(book, SOURCES.find((source) => source.id === book.source)));
+}));
+
+app.get('/api/download', handle(async (req, res) => {
+  const book = parseBook(req.query);
+  const buffer = await fetchBook(book);
+  res.attachment(bookFilename(book.title));
+  res.type('application/epub+zip');
+  res.send(buffer);
+}));
+
+// ── Sending to a device ──────────────────────────────────────────────────────
 function buildTransport(sender) {
   return nodemailer.createTransport({
     host:   sender.host,
@@ -251,146 +133,72 @@ function buildTransport(sender) {
   });
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// SEARCH & DOWNLOAD strategies
-// ═══════════════════════════════════════════════════════════════════════════
-
-async function zLibrarySearch(query, baseUrl) {
-  let page;
-  try {
-    const b = await getBrowser();
-    page = await b.newPage();
-    await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
-    await page.setExtraHTTPHeaders({ 'Accept-Language': 'en-US,en;q=0.9' });
-
-    const url = `${baseUrl}/s/${encodeURIComponent(query)}/?extensions%5B0%5D=EPUB`;
-    console.log(`Searching: ${url}`);
-    await page.goto(url, { waitUntil: 'networkidle0', timeout: 60000 });
-    await page.waitForSelector('z-bookcard', { timeout: 20000 }).catch(() => {});
-
-    const results = await page.evaluate((base) => {
-      return Array.from(document.querySelectorAll('z-bookcard'))
-        .filter(c => (c.getAttribute('extension') || '').toLowerCase() === 'epub')
-        .map(card => {
-          const href = card.getAttribute('href') || '';
-          return {
-            title:     card.querySelector('[slot="title"]')?.textContent?.trim() || '(no title)',
-            author:    card.querySelector('[slot="author"]')?.textContent?.trim() || '',
-            publisher: card.getAttribute('publisher') || '',
-            language:  card.getAttribute('language')  || '',
-            year:      card.getAttribute('year')       || '',
-            extension: card.getAttribute('extension')  || '',
-            filesize:  card.getAttribute('filesize')   || '',
-            rating:    card.getAttribute('rating')     || '',
-            quality:   card.getAttribute('quality')    || '',
-            cover:     card.querySelector('img')?.getAttribute('data-src') || '',
-            dl:        card.getAttribute('download')   || '',
-            url:       href.startsWith('http') ? href : base + href,
-          };
-        });
-    }, baseUrl);
-
-    return results.map(result => ({ ...result, strategy: 'zlibrary' }));
-  } finally {
-    if (page) await page.close().catch(() => {});
-  }
+function explainMailError(err) {
+  if (err.code === 'EAUTH') return 'The email account refused the password. Update it in Settings.';
+  if (err.responseCode === 552 || /size|too large/i.test(err.response || '')) return 'This book is too large for the email account. Try a smaller edition.';
+  return `The email could not be sent: ${err.message}`;
 }
 
-const downloadStrategies = new Map();
-const zLibraryStrategy = new ZLibraryStrategy({ search: zLibrarySearch, download: downloadToBuffer });
-downloadStrategies.set(zLibraryStrategy.name, zLibraryStrategy);
-const sourceStrategy = new AnnasArchiveStrategy({
-  getBrowser,
-  fetchWithRedirects,
-  onProgress: broadcastDownloadProgress,
-});
-downloadStrategies.set(sourceStrategy.name, sourceStrategy);
+async function deliver(send, startEmailing) {
+  const profile = profileStore.read().find((item) => item.id === send.profileId);
+  if (!profile) throw new Error('This device no longer exists.');
+  const sender = senderStore.read().find((item) => item.id === profile.senderId);
+  if (!sender) throw new Error('The email account of this device no longer exists.');
 
-function strategyFor(name, dl) {
-  const normalizedName = name === 'legacy' ? 'zlibrary' : name;
-  const strategy = downloadStrategies.get(normalizedName || (/^\/dl\//.test(dl || '') ? 'zlibrary' : 'source'));
-  return strategy && strategy.isValidDownloadId(dl) ? strategy : null;
+  const content = await fetchBook(send.book);
+  if (!startEmailing()) return; // Cancelled while downloading.
+  await buildTransport(sender).sendMail({
+    from:        `"Easereader" <${sender.user}>`,
+    to:          profile.destEmail,
+    subject:     send.book.title,
+    text:        `${send.book.title}${send.book.author ? ` by ${send.book.author}` : ''} is attached.`,
+    attachments: [{ filename: bookFilename(send.book.title), content, contentType: 'application/epub+zip' }],
+  }).catch((err) => { throw new Error(explainMailError(err)); });
 }
 
-function allowedBookSourceUrl(group, requestedUrl) {
-  const options = BOOK_SOURCE_OPTIONS[group] || [];
-  const requested = String(requestedUrl || '').trim();
-  const selected = options.find(option => option.url === requested);
-  if (!selected) {
-    const err = new Error(`Missing or invalid ${group} URL`);
-    err.statusCode = 400;
-    throw err;
-  }
-  return selected.url;
-}
+const sendQueue = new SendQueue({ store: sendStore, deliver });
 
-function requestedBookSources(input) {
-  return {
-    zlibraryUrl: allowedBookSourceUrl('zlibrary', input.zlibraryUrl),
-    sourceUrl: allowedBookSourceUrl('AnnasArchive', input.sourceUrl),
-  };
-}
+app.get('/api/sends', (_req, res) => res.json(sendQueue.list()));
 
-app.get('/api/book-sources', (_req, res) => res.json(BOOK_SOURCE_OPTIONS));
+app.post('/api/sends', handle((req, res) => {
+  const book = parseBook(req.body.book);
+  const profile = profileStore.read().find((item) => item.id === req.body.profileId);
+  if (!profile) return res.status(404).json({ error: 'Device not found' });
+  res.status(202).json(sendQueue.add(book, profile));
+}));
 
-app.get('/api/search', async (req, res) => {
-  const query = (req.query.q || '').trim();
-  if (!query) return res.json({ results: [] });
-  try {
-    const strategy = strategyFor(req.query.strategy, req.query.strategy === 'zlibrary' ? '/dl/placeholder' : '0'.repeat(32));
-    if (!strategy) return res.status(400).json({ error: 'Invalid book source strategy' });
-    const sources = requestedBookSources(req.query);
-    const baseUrl = strategy.name === 'zlibrary' ? sources.zlibraryUrl : sources.sourceUrl;
-    res.json({ results: await strategy.search(query, { baseUrl }) });
-  } catch (err) {
-    console.error('Search error:', err.message);
-    res.status(err.statusCode || 500).json({ error: err.message });
-  }
+app.post('/api/sends/:id/retry', (req, res) => {
+  const send = sendQueue.retry(req.params.id);
+  if (!send) return res.status(409).json({ error: 'This send cannot be retried' });
+  res.status(202).json(send);
 });
 
-app.get('/api/download', async (req, res) => {
-  const dlPath = req.query.dl;
-  const strategy = strategyFor(req.query.strategy, dlPath);
-  const title  = (req.query.title || 'ebook').trim();
-
-  if (!strategy) {
-    return res.status(400).json({ error: 'Invalid download path' });
-  }
-  const safeName = title.replace(/[^\w\s\-()']/g, '').trim().replace(/\s+/g, '_').substring(0, 100) || 'ebook';
-
-  try {
-    const sources = requestedBookSources(req.query);
-    const baseUrl = strategy.name === 'zlibrary' ? sources.zlibraryUrl : sources.sourceUrl;
-    const download = await strategy.download(dlPath, title, { baseUrl });
-    res.setHeader('Content-Type', download.contentType || 'application/epub+zip');
-    res.setHeader('Content-Disposition', `attachment; filename="${safeName}.epub"`);
-    res.setHeader('Content-Length', String(download.buffer.length));
-    res.end(download.buffer);
-  } catch (err) {
-    console.error('Download error:', err.message);
-    if (!res.headersSent) {
-      if (err.code === 'SOURCE_HTML') {
-        return res.status(429).json({
-          error: err.message,
-          htmlPreviewId: err.htmlPreviewId || null,
-        });
-      }
-      if (err.code === 'UPSTREAM_503_BROWSER_RESTARTED') {
-        return res.status(503).json({
-          error: err.message,
-          retrySuggested: true,
-          puppeteerRestarted: true,
-        });
-      }
-      res.status(err.statusCode || 500).json({ error: err.message });
-    }
-  }
+app.delete('/api/sends/:id', (req, res) => {
+  if (!sendQueue.cancel(req.params.id)) return res.status(409).json({ error: 'Too late, the book is already on its way' });
+  res.json({ ok: true });
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
-// SENDERS CRUD
-// ═══════════════════════════════════════════════════════════════════════════
+// ── Saved for later ──────────────────────────────────────────────────────────
+app.get('/api/saved', (_req, res) => res.json(savedStore.read()));
 
+app.post('/api/saved', handle((req, res) => {
+  const book = parseBook(req.body.book);
+  const { profileId } = req.body;
+  if (!profileStore.read().some((item) => item.id === profileId)) return res.status(404).json({ error: 'Device not found' });
+  const saved = savedStore.read();
+  const existing = saved.find((item) => item.profileId === profileId && item.book.source === book.source && item.book.id === book.id);
+  if (existing) return res.json(existing);
+  const item = { id: uuidv4(), profileId, book, createdAt: new Date().toISOString() };
+  savedStore.write([item, ...saved]);
+  res.status(201).json(item);
+}));
+
+app.delete('/api/saved/:id', (req, res) => {
+  savedStore.write(savedStore.read().filter((item) => item.id !== req.params.id));
+  res.json({ ok: true });
+});
+
+// ── Senders ──────────────────────────────────────────────────────────────────
 const SENSITIVE = ['password'];
 
 function stripSensitive(sender) {
@@ -400,7 +208,7 @@ function stripSensitive(sender) {
 }
 
 app.get('/api/senders', (req, res) => {
-  res.json(readJSON(SENDERS_FILE).map(stripSensitive));
+  res.json(senderStore.read().map(stripSensitive));
 });
 
 app.post('/api/senders', (req, res) => {
@@ -408,7 +216,7 @@ app.post('/api/senders', (req, res) => {
   if (!user) return res.status(400).json({ error: 'user is required' });
   if (!host || !password) return res.status(400).json({ error: 'host and password required for SMTP' });
 
-  const senders = readJSON(SENDERS_FILE);
+  const senders = senderStore.read();
   const sender = {
     id: uuidv4(),
     type: 'smtp',
@@ -419,12 +227,12 @@ app.post('/api/senders', (req, res) => {
     password,
   };
   senders.push(sender);
-  writeJSON(SENDERS_FILE, senders);
+  senderStore.write(senders);
   res.json(stripSensitive(sender));
 });
 
 app.put('/api/senders/:id', (req, res) => {
-  const senders = readJSON(SENDERS_FILE);
+  const senders = senderStore.read();
   const idx = senders.findIndex(s => s.id === req.params.id);
   if (idx === -1) return res.status(404).json({ error: 'Sender not found' });
 
@@ -437,19 +245,19 @@ app.put('/api/senders/:id', (req, res) => {
     return res.status(400).json({ error: 'user, host and password are required' });
   }
   senders[idx] = next;
-  writeJSON(SENDERS_FILE, senders);
+  senderStore.write(senders);
   res.json(stripSensitive(senders[idx]));
 });
 
 app.delete('/api/senders/:id', (req, res) => {
-  let senders = readJSON(SENDERS_FILE);
+  let senders = senderStore.read();
   const exists = senders.some(s => s.id === req.params.id);
   if (!exists) return res.status(404).json({ error: 'Sender not found' });
   senders = senders.filter(s => s.id !== req.params.id);
-  writeJSON(SENDERS_FILE, senders);
+  senderStore.write(senders);
   // Remove any profile that uses this sender
-  const profiles = readJSON(PROFILES_FILE).filter(p => p.senderId !== req.params.id);
-  writeJSON(PROFILES_FILE, profiles);
+  const profiles = profileStore.read().filter(p => p.senderId !== req.params.id);
+  profileStore.write(profiles);
   res.json({ ok: true });
 });
 
@@ -458,17 +266,17 @@ app.post('/api/senders/:id/test', async (req, res) => {
   if (!destEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(destEmail)) {
     return res.status(400).json({ error: 'A valid destination email is required' });
   }
-  const senders = readJSON(SENDERS_FILE);
+  const senders = senderStore.read();
   const sender  = senders.find(s => s.id === req.params.id);
   if (!sender) return res.status(404).json({ error: 'Sender not found' });
 
   try {
     const transport = buildTransport(sender);
     await transport.sendMail({
-      from:    `"Ebook Search" <${sender.user}>`,
+      from:    `"Easereader" <${sender.user}>`,
       to:      destEmail,
       subject: `Test from ${sender.user}`,
-      text:    `This is a test email from the Ebook Search app.\nSender: ${sender.user} (SMTP)`,
+      text:    `This is a test email from the Easereader app.\nSender: ${sender.user} (SMTP)`,
     });
     res.json({ ok: true });
   } catch (err) {
@@ -477,13 +285,11 @@ app.post('/api/senders/:id/test', async (req, res) => {
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
-// PROFILES CRUD
-// ═══════════════════════════════════════════════════════════════════════════
+// ── Profiles ─────────────────────────────────────────────────────────────────
 
 app.get('/api/profiles', (req, res) => {
-  const profiles = readJSON(PROFILES_FILE);
-  const senders  = readJSON(SENDERS_FILE);
+  const profiles = profileStore.read();
+  const senders  = senderStore.read();
   res.json(profiles.map(p => ({
     ...p,
     senderLabel: senders.find(s => s.id === p.senderId)?.user || '(deleted)',
@@ -495,10 +301,10 @@ app.post('/api/profiles', upload.single('image'), (req, res) => {
   if (!name || !destEmail || !senderId) return res.status(400).json({ error: 'name, destEmail and senderId are required' });
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(destEmail)) return res.status(400).json({ error: 'Invalid destEmail' });
 
-  const senders = readJSON(SENDERS_FILE);
+  const senders = senderStore.read();
   if (!senders.find(s => s.id === senderId)) return res.status(400).json({ error: 'Unknown senderId' });
 
-  const profiles = readJSON(PROFILES_FILE);
+  const profiles = profileStore.read();
   const profile = {
     id: uuidv4(),
     name,
@@ -507,18 +313,20 @@ app.post('/api/profiles', upload.single('image'), (req, res) => {
     imagePath: req.file ? `/uploads/${req.file.filename}` : null,
   };
   profiles.push(profile);
-  writeJSON(PROFILES_FILE, profiles);
+  profileStore.write(profiles);
   const senderLabel = senders.find(s => s.id === senderId)?.user || '';
   res.json({ ...profile, senderLabel });
 });
 
 app.put('/api/profiles/:id', upload.single('image'), (req, res) => {
-  const profiles = readJSON(PROFILES_FILE);
+  const profiles = profileStore.read();
   const idx = profiles.findIndex(p => p.id === req.params.id);
   if (idx === -1) return res.status(404).json({ error: 'Profile not found' });
 
   const { name, destEmail, senderId } = req.body;
   if (destEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(destEmail)) return res.status(400).json({ error: 'Invalid destEmail' });
+
+  if (senderId && !senderStore.read().some(s => s.id === senderId)) return res.status(400).json({ error: 'Unknown senderId' });
 
   // If new image uploaded, delete old one
   if (req.file && profiles[idx].imagePath) {
@@ -533,13 +341,13 @@ app.put('/api/profiles/:id', upload.single('image'), (req, res) => {
     ...(senderId  ? { senderId }  : {}),
     ...(req.file  ? { imagePath: `/uploads/${req.file.filename}` } : {}),
   };
-  writeJSON(PROFILES_FILE, profiles);
-  const senders = readJSON(SENDERS_FILE);
+  profileStore.write(profiles);
+  const senders = senderStore.read();
   res.json({ ...profiles[idx], senderLabel: senders.find(s => s.id === profiles[idx].senderId)?.user || '' });
 });
 
 app.delete('/api/profiles/:id', (req, res) => {
-  let profiles = readJSON(PROFILES_FILE);
+  let profiles = profileStore.read();
   const target = profiles.find(p => p.id === req.params.id);
   if (!target) return res.status(404).json({ error: 'Profile not found' });
   // Delete image file if present
@@ -548,97 +356,31 @@ app.delete('/api/profiles/:id', (req, res) => {
     fs.unlink(file, () => {});
   }
   profiles = profiles.filter(p => p.id !== req.params.id);
-  writeJSON(PROFILES_FILE, profiles);
+  profileStore.write(profiles);
   res.json({ ok: true });
 });
 
-// ═══════════════════════════════════════════════════════════════════════════
-// SEND (download + email)
-// ═══════════════════════════════════════════════════════════════════════════
-
-app.post('/api/send', async (req, res) => {
-  const { dl, title, profileId, strategy: strategyName } = req.body;
-  if (!dl || !profileId) return res.status(400).json({ error: 'dl and profileId are required' });
-
-  const profiles = readJSON(PROFILES_FILE);
-  const profile  = profiles.find(p => p.id === profileId);
-  if (!profile) return res.status(404).json({ error: 'Profile not found' });
-
-  const senders = readJSON(SENDERS_FILE);
-  const sender  = senders.find(s => s.id === profile.senderId);
-  if (!sender)  return res.status(404).json({ error: 'Sender not found' });
-
-  const safeName = (title || 'ebook').replace(/[^\w\s\-()']/g, '').trim().replace(/\s+/g, '_').substring(0, 100) || 'ebook';
-  const strategy = strategyFor(strategyName, dl);
-  if (!strategy) return res.status(400).json({ error: 'Invalid download id or strategy' });
-
-  try {
-    const sources = requestedBookSources(req.body);
-    console.log(`Sending "${safeName}.epub" to ${profile.destEmail} via ${sender.user}…`);
-    const baseUrl = strategy.name === 'zlibrary' ? sources.zlibraryUrl : sources.sourceUrl;
-    const download  = await strategy.download(dl, title || '', { baseUrl });
-    const buffer    = download.buffer;
-
-    const transport = buildTransport(sender);
-
-    await transport.sendMail({
-      from:        `"Ebook Search" <${sender.user}>`,
-      to:          profile.destEmail,
-      subject:     `Book: ${title || safeName}`,
-      text:        `Your ebook "${title || safeName}" is attached.`,
-      attachments: [{ filename: `${safeName}.epub`, content: buffer, contentType: 'application/epub+zip' }],
-    });
-
-    console.log(`Sent "${safeName}.epub" to ${profile.destEmail}`);
-    res.json({ ok: true });
-  } catch (err) {
-    console.error('Send error:', err.message);
-    if (err.code === 'SOURCE_HTML') {
-      return res.status(429).json({
-        error: err.message,
-        htmlPreviewId: err.htmlPreviewId || null,
-      });
-    }
-    if (err.code === 'UPSTREAM_503_BROWSER_RESTARTED') {
-      return res.status(503).json({
-        error: err.message,
-        retrySuggested: true,
-        puppeteerRestarted: true,
-      });
-    }
-    res.status(err.statusCode || 500).json({ error: err.message });
-  }
-});
-
-app.get('/api/debug/html/:id', (req, res) => {
-  const item = htmlPreviews.get(req.params.id);
-  if (!item) {
-    return res.status(404).type('text/plain').send('HTML preview not found or expired.');
-  }
-  res.setHeader('Content-Type', item.contentType || 'text/html; charset=utf-8');
-  res.send(item.html);
-});
+// Unknown API routes must not fall through to the single-page app.
+app.use('/api', (_req, res) => res.status(404).json({ error: 'Not found' }));
 
 // Serve production frontend build if present.
 const frontendDist = path.join(__dirname, 'frontend', 'dist');
 if (fs.existsSync(frontendDist)) {
   app.use(express.static(frontendDist));
-  app.get('*', (_req, res) => {
-    res.sendFile(path.join(frontendDist, 'index.html'));
-  });
+  app.get('*', (_req, res) => res.sendFile(path.join(frontendDist, 'index.html')));
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// START
-// ═══════════════════════════════════════════════════════════════════════════
+// Upload and JSON parsing errors.
+app.use((err, _req, res, _next) => {
+  res.status(err.statusCode || 400).json({ error: err.message });
+});
 
 const server = app.listen(PORT, () => console.log(`Easereader API running at http://localhost:${PORT}`));
-progressWebSocketServer = new WebSocketServer({ server, path: '/ws/download-progress' });
-progressWebSocketServer.on('connection', socket => {
-  socket.send(JSON.stringify({ type: 'connected', timestamp: new Date().toISOString() }));
-});
 
-process.on('SIGINT', async () => {
-  if (browser) await browser.close();
-  process.exit();
-});
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, async () => {
+    server.close();
+    await closeBrowser(signal);
+    process.exit(0);
+  });
+}

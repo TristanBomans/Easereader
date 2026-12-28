@@ -15,14 +15,7 @@ export function getInitials(name: string): string {
 }
 
 export function deterministicColor(name: string): string {
-  const colors = [
-    'oklch(0.62 0.19 259.8)',
-    'oklch(0.58 0.22 27.3)',
-    'oklch(0.62 0.17 149.2)',
-    'oklch(0.72 0.17 78.6)',
-    'oklch(0.65 0.15 230)',
-    'oklch(0.55 0.18 300)',
-  ];
+  const colors = [250, 25, 150, 75, 200, 310].map((hue) => `oklch(0.48 0.09 ${hue})`);
   let hash = 0;
   for (let i = 0; i < name.length; i++) {
     hash = name.charCodeAt(i) + ((hash << 5) - hash);

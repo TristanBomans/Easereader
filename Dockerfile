@@ -66,4 +66,5 @@ VOLUME ["/config"]
 
 EXPOSE 3000
 
-CMD ["npm", "start"]
+# Run node directly so it receives the stop signal and can close Chromium.
+CMD ["node", "server.js"]

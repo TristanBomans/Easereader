@@ -1,3 +1,5 @@
+> Historical: this describes the first UI and an older API. See README.md and AGENTS.md for the current app.
+
 # Easereader new UI specification
 
 ## Goal
