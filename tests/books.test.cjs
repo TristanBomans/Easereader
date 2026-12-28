@@ -65,6 +65,35 @@ test('the Gutenberg feed yields books only', () => {
   ]);
 });
 
+test('LibGen results keep only EPUBs and build cover proxy URLs', () => {
+  const { parseSearchPage, isDownloadId, coverUrl } = require('../lib/sources/libgen');
+  const row = (md5, fid, ext, title, author, lang, year, size) => `
+    <tr><td><b>Series Name</b><br><a href="edition.php?id=123">${title} <i>1</i></a>
+    <span class="badge badge-secondary">f ${fid}</span></td>
+    <td>${author}</td><td>Publisher</td><td><nobr>${year}</nobr></td><td>${lang}</td>
+    <td>0</td><td><nobr><a href="/file.php?id=1">${size}</a></nobr></td><td>${ext}</td>
+    <td><a href="/ads.php?md5=${md5}"><span>1</span></a></td></tr>`;
+  const html = `<table id="tablelibgen">
+    <tr><th>Title</th></tr>
+    ${row('a'.repeat(32), '10090165', 'epub', 'To Match Mr. Darcy &amp; More', 'Nora Jane Crawford', 'English', '2026', '630 kB')}
+    ${row('b'.repeat(32), '7118356', 'mobi', 'Not an EPUB', 'Someone', 'English', '2024', '1 MB')}
+    ${row('c'.repeat(32), '6961785', 'epub', 'Sisterhood of Dune', 'Brian Herbert', 'English', '', '695 kB')}
+  </table>`;
+  const books = parseSearchPage(html, 'https://libgen.li');
+  assert.equal(books.length, 2, 'non-EPUB rows are dropped');
+  assert.equal(books[0].title, 'To Match Mr. Darcy & More', 'edition number is stripped');
+  assert.equal(books[0].author, 'Nora Jane Crawford');
+  assert.equal(books[0].year, '2026');
+  assert.equal(books[0].cover, `/api/cover?source=libgen&id=${'a'.repeat(32)}&fid=10090165`);
+  assert.equal(books[1].year, '', 'missing year stays empty');
+  assert.equal(isDownloadId('a'.repeat(32)), true);
+  assert.equal(isDownloadId('not-a-md5'), false);
+  // The cover proxy builds the real URL from the file ID and md5.
+  const url = coverUrl({ id: 'a'.repeat(32), cover: '?fid=10090165' }, 'https://libgen.li');
+  assert.equal(url, `https://libgen.li/fictioncovers/10090000/${'a'.repeat(32)}.jpg`);
+});
+
+
 function queue(deliver, seed = []) {
   const store = new JsonList(path.join(mkdtempSync(path.join(os.tmpdir(), 'easereader-')), 'sends.json'));
   store.write(seed);

@@ -15,7 +15,11 @@ const app  = express();
 const PORT = Number(process.env.PORT || 3000);
 
 // Order matters: results of the first source come first.
-const SOURCES = [require('./lib/sources/zlibrary'), require('./lib/sources/gutenberg')];
+const SOURCES = [
+  require('./lib/sources/zlibrary'),
+  require('./lib/sources/libgen'),
+  require('./lib/sources/gutenberg'),
+];
 
 const DATA_DIR    = process.env.CONFIG_DIR || path.join(__dirname, 'data');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
@@ -67,7 +71,8 @@ function parseBook(input) {
   const source = SOURCES.find((candidate) => candidate.id === book.source);
   if (!source || !source.isDownloadId(book.id)) throw badRequest('Unknown book');
   book.title = cleanTitle(book.title) || 'Untitled';
-  if (!/^https?:\/\//.test(book.cover)) book.cover = '';
+  // Covers are either absolute URLs or paths on our own /api/cover proxy.
+  if (!/^(https?:\/\/|\/api\/cover\?)/.test(book.cover)) book.cover = '';
   return book;
 }
 
@@ -113,6 +118,51 @@ app.get('/api/search', handle(async (req, res) => {
 app.get('/api/details', handle(async (req, res) => {
   const book = parseBook(req.query);
   res.json(await bookDetails(book, SOURCES.find((source) => source.id === book.source)));
+}));
+
+// Some sources (LibGen) refuse to serve covers without a Referer header, which
+// a browser will not send cross-origin. Proxy them so <img> tags just work.
+const coverCache = new Map();
+
+app.get('/api/cover', handle(async (req, res) => {
+  const source = SOURCES.find((candidate) => candidate.id === req.query.source);
+  if (!source?.coverUrl) return res.status(404).end();
+  const book = { id: collapse(req.query.id), cover: collapse(req.query.fid ? `?fid=${req.query.fid}` : '') };
+  if (!source.isDownloadId(book.id)) return res.status(400).end();
+
+  const key = `${source.id}:${book.id}:${req.query.fid || ''}`;
+  const cached = coverCache.get(key);
+  if (cached && Date.now() - cached.at < 24 * 60 * 60 * 1000) {
+    res.set('Content-Type', cached.type).set('Cache-Control', 'public, max-age=86400');
+    return res.send(cached.body);
+  }
+
+  let lastError;
+  for (const base of source.DOMAINS || []) {
+    const url = source.coverUrl(book, base);
+    if (!url) continue;
+    try {
+      const response = await fetch(url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          Referer: `${base}/`,
+        },
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const body = Buffer.from(await response.arrayBuffer());
+      if (body.length < 100) throw new Error('empty cover');
+      const type = response.headers.get('content-type') || 'image/jpeg';
+      if (coverCache.size > 500) coverCache.delete(coverCache.keys().next().value);
+      coverCache.set(key, { at: Date.now(), body, type });
+      res.set('Content-Type', type).set('Cache-Control', 'public, max-age=86400');
+      return res.send(body);
+    } catch (err) {
+      console.warn(`[cover] ${url} failed: ${err.message}`);
+      lastError = err;
+    }
+  }
+  res.status(502).json({ error: lastError?.message || 'Cover not found' });
 }));
 
 app.get('/api/download', handle(async (req, res) => {

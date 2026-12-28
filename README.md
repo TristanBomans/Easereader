@@ -46,6 +46,6 @@ Easereader has no login. Keep it on a private network such as Tailscale.
 
 ## Book sources
 
-Each file in `lib/sources/` is one source, listed in `SOURCES` in `server.js`. All sources are searched at once; when one is down the others still answer and the app says which is missing. Z-Library tries its known domains in turn, starting with the last one that worked. Project Gutenberg covers books in the public domain.
+Each file in `lib/sources/` is one source, listed in `SOURCES` in `server.js`. All sources are searched at once; when one is down the others still answer and the app says which is missing. Z-Library tries its known domains in turn, starting with the last one that worked. Library Genesis (libgen.li) covers recent fiction and non-fiction; its covers need a Referer header, so the server proxies them through `/api/cover`. Project Gutenberg covers books in the public domain.
 
 Sending happens in a queue on the server (`lib/sends.js`), so the app can be closed meanwhile.
